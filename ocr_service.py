@@ -5,6 +5,7 @@ import pytesseract
 from PIL import Image, ImageOps
 
 MIN_PDF_CHARS = 80
+MAX_PDF_PAGES = 100
 TESSERACT_CONFIG = "--oem 3 --psm 6"
 
 
@@ -25,6 +26,10 @@ def extract_text(file_bytes: bytes, filename: str) -> str:
 def extract_from_pdf(file_bytes: bytes) -> str:
     text = ""
     with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+        if len(pdf.pages) > MAX_PDF_PAGES:
+            raise ValueError(
+                f"PDF has more than {MAX_PDF_PAGES} pages. Split it into smaller files before analysing."
+            )
         for page in pdf.pages:
             page_text = page.extract_text(layout=True) or ""
             if len(page_text.strip()) >= 20:
@@ -44,6 +49,10 @@ def ocr_scanned_pdf(file_bytes: bytes) -> str:
         )
 
     document = fitz.open(stream=file_bytes, filetype="pdf")
+    if document.page_count > MAX_PDF_PAGES:
+        raise ValueError(
+            f"PDF has more than {MAX_PDF_PAGES} pages. Split it into smaller files before analysing."
+        )
     pages = []
     for page in document:
         pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), colorspace=fitz.csGRAY)

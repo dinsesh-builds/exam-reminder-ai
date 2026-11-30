@@ -11,6 +11,7 @@ from ocr_service import extract_text
 app = FastAPI(title="Exam Reminder", version="2.0")
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_TEXT_CHARS = 500_000
 ALLOWED_EXTENSIONS = {".txt", ".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".tiff"}
 MAGIC = {
     ".pdf": b"%PDF",
@@ -21,8 +22,21 @@ MAGIC = {
     ".tiff": (b"II*\x00", b"MM\x00*"),
 }
 
-origins = os.getenv("EXAM_ALLOWED_ORIGINS")
-allow_origins = origins.split(",") if origins else ["null", "http://127.0.0.1:8000", "http://localhost:8000"]
+def configured_origins() -> list[str]:
+    """Origins allowed to call the API. 'null' is never allowed: a sandboxed
+    iframe can forge it and read cross-origin responses."""
+    configured = os.getenv("EXAM_ALLOWED_ORIGINS")
+    if configured:
+        values = [value.strip() for value in configured.split(",") if value.strip()]
+    else:
+        values = ["http://127.0.0.1:8000", "http://localhost:8000"]
+    unsafe = [value for value in values if value.lower() in ("null", "*")]
+    if unsafe:
+        raise RuntimeError(f"Refusing unsafe CORS origins: {', '.join(unsafe)}")
+    return values
+
+
+allow_origins = configured_origins()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allow_origins,
@@ -88,10 +102,13 @@ def find_definitions(text: str) -> list:
     return list(set(found))[:10]
 
 def find_comparisons(text: str) -> list:
+    # Bounded repetitions keep match sizes predictable: an uploaded document can
+    # be up to 10 MB, so extracted phrases should not be allowed to grow without
+    # limit. The patterns themselves were measured as linear, not a ReDoS flaw.
     patterns = [
-        r"([A-Z][a-zA-Z]+)\s+(?:vs|versus|vs\.)\s+([A-Z][a-zA-Z]+)",
-        r"difference between\s+([A-Z][a-zA-Z\s]+)\s+and\s+([A-Z][a-zA-Z\s]+)",
-        r"compare\s+([A-Z][a-zA-Z\s]+)\s+(?:with|and|to)\s+([A-Z][a-zA-Z\s]+)",
+        r"([A-Z][a-zA-Z]{1,40})\s+(?:vs|versus|vs\.)\s+([A-Z][a-zA-Z]{1,40})",
+        r"difference between\s+([A-Z][a-zA-Z\s]{2,60})\s+and\s+([A-Z][a-zA-Z\s]{2,60})",
+        r"compare\s+([A-Z][a-zA-Z\s]{2,60})\s+(?:with|and|to)\s+([A-Z][a-zA-Z\s]{2,60})",
     ]
     found = []
     for p in patterns:
@@ -245,6 +262,11 @@ async def analyze(
         raise HTTPException(status_code=400, detail="Could not read text from that file.")
     if not raw_text.strip():
         raise HTTPException(status_code=400, detail="No readable text found in that file. Try a text based PDF or a clear image.")
+    if len(raw_text) > MAX_TEXT_CHARS:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Document has more than {MAX_TEXT_CHARS} characters. Split it into smaller files before analysing.",
+        )
     analysis = analyze_notes(raw_text)
 
     days_remaining = None
